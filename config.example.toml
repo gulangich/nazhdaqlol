@@ -1,0 +1,21 @@
+# Образец настроек. Скопируй в config.toml на сервере и заполни.
+# Сам config.toml в репозиторий не класть.
+
+domain = "example.com"
+bot_token = "123456789:AA_REPLACE_WITH_BOT_TOKEN"
+allowed_tg_ids = [123456789]
+
+db_path = "mail2tg.db"
+html_dir = "html"
+html_ttl_hours = 24
+
+listen = "127.0.0.1:8080"
+ingest_secret = "PASTE_OUTPUT_OF_openssl_rand_hex_32_HERE"
+max_message_bytes = 26214400
+
+[gen]
+alphabet = "0123456789abcdefghjkmnpqrstvwxyz"
+min_len = 4
+max_len = 8
+attempts = 10
+reserved = ["postmaster", "abuse", "admin", "root", "hostmaster", "webmaster", "support", "info", "mail", "mx", "noreply", "security", "www"]
