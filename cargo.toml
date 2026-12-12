@@ -1,0 +1,17 @@
+[package]
+name = "mail2tg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+getrandom = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Сборка под слабый сервер: без отладочной информации и без LTO,
+# один блок кодогенерации — меньше пик памяти при линковке.
+[profile.release]
+debug = false
+lto = false
+codegen-units = 1
+strip = true
