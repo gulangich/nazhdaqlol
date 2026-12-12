@@ -2,22 +2,10 @@
 // Все обращения к БД собраны в этом файле.
 // Запросы к letters и outbox добавим вместе с ingest.rs и queue.rs.
 
+use crate::config::Gen;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-// Алфавит ровно 32 символа: цифры и латиница без i, l, o, u.
-//这样的 набор не путается при диктовке и даёт равномерный выбор по 5 битам.
-const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
-const MIN_LEN: usize = 4;
-const MAX_LEN: usize = 8;
-const ATTEMPTS: usize = 10;
-
-// Имена, которые не выдаются никому. postmaster и abuse нужны для жалоб.
-const RESERVED: &[&str] = &[
-    "postmaster", "abuse", "admin", "root", "hostmaster", "webmaster",
-    "support", "info", "mail", "mx", "noreply", "security", "www",
-];
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS users (
@@ -141,10 +129,6 @@ fn migrate(conn: &Connection) -> Result<()> {
         "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')",
         [],
     )?;
-    conn.execute(
-        "INSERT OR IGNORE INTO meta (key, value) VALUES ('current_len', ?1)",
-        params![MIN_LEN.to_string()],
-    )?;
     Ok(())
 }
 
@@ -177,16 +161,23 @@ pub fn user_by_tg_id(conn: &Connection, tg_id: i64) -> Result<Option<User>> {
 
 // Случайный адрес. Алфавит из 32 символов, поэтому младшие 5 бит
 // случайного байта дают равномерный выбор без перекоса.
-fn random_local_part(len: usize) -> Result<String> {
+fn random_local_part(len: usize, alphabet: &[u8]) -> Result<String> {
     let mut bytes = vec![0u8; len];
     getrandom::getrandom(&mut bytes).context("не удалось получить случайные байты")?;
-    Ok(bytes.iter().map(|b| ALPHABET[(b & 31) as usize] as char).collect())
+    Ok(bytes
+        .iter()
+        .map(|b| alphabet[(b & 31) as usize] as char)
+        .collect())
 }
 
 // Выдача случайного ящика. Проверка лимита и вставка идут в одной
 // транзакции. Коллизия по UNIQUE — не ошибка, просто новая попытка.
 // Все попытки на текущей длине исчерпаны — длина растёт навсегда.
-pub fn create_random_mailbox(conn: &mut Connection, user_id: i64) -> Result<String> {
+pub fn create_random_mailbox(
+    conn: &mut Connection,
+    user_id: i64,
+    gen: &Gen,
+) -> Result<String> {
     let tx = conn.transaction()?;
 
     let plan: String = tx.query_row(
@@ -210,14 +201,15 @@ pub fn create_random_mailbox(conn: &mut Connection, user_id: i64) -> Result<Stri
             "SELECT value FROM meta WHERE key = 'current_len'",
             [],
             |r| r.get::<_, String>(0),
-        )?
-        .parse()
-        .unwrap_or(MIN_LEN);
+        )
+        .optional()?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(gen.min_len);
 
     let local_part = 'search: loop {
-        for _ in 0..ATTEMPTS {
-            let candidate = random_local_part(len)?;
-            if RESERVED.contains(&candidate.as_str()) {
+        for _ in 0..gen.attempts {
+            let candidate = random_local_part(len, gen.alphabet.as_bytes())?;
+            if gen.is_reserved(&candidate) {
                 continue;
             }
             let inserted = tx.execute(
@@ -229,12 +221,13 @@ pub fn create_random_mailbox(conn: &mut Connection, user_id: i64) -> Result<Stri
                 break 'search candidate;
             }
         }
-        if len >= MAX_LEN {
+        if len >= gen.max_len {
             bail!("свободные адреса закончились");
         }
         len += 1;
         tx.execute(
-            "UPDATE meta SET value = ?1 WHERE key = 'current_len'",
+            "INSERT INTO meta (key, value) VALUES ('current_len', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![len.to_string()],
         )?;
     };
@@ -244,7 +237,12 @@ pub fn create_random_mailbox(conn: &mut Connection, user_id: i64) -> Result<Stri
 }
 
 // Именной ящик для премиума.
-pub fn create_named_mailbox(conn: &Connection, user_id: i64, name: &str) -> Result<String> {
+pub fn create_named_mailbox(
+    conn: &Connection,
+    user_id: i64,
+    name: &str,
+    gen: &Gen,
+) -> Result<String> {
     let lp = normalize(name);
     if lp.len() < 3
         || !lp
@@ -253,7 +251,7 @@ pub fn create_named_mailbox(conn: &Connection, user_id: i64, name: &str) -> Resu
     {
         bail!("имя ящика: латиница в нижнем регистре, цифры, точка и дефис, минимум 3 символа");
     }
-    if RESERVED.contains(&lp.as_str()) {
+    if gen.is_reserved(&lp) {
         bail!("это имя зарезервировано");
     }
     let inserted = conn.execute(
